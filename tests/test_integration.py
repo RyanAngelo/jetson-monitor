@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Integration tests for the Flask application."""
 
+import re
 import unittest
 import json
 import sys
@@ -149,7 +150,6 @@ class TestIntegration(unittest.TestCase):
         
         timestamp = data['timestamp']
         # Should be in format: YYYY-MM-DD HH:MM:SS
-        import re
         timestamp_pattern = r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$'
         self.assertIsNotNone(re.match(timestamp_pattern, timestamp))
 
@@ -160,7 +160,6 @@ class TestIntegration(unittest.TestCase):
         
         uptime = data['uptime']
         # Should be in format: Xh Ym Zs
-        import re
         uptime_pattern = r'^\d+h \d+m \d+s$'
         self.assertIsNotNone(re.match(uptime_pattern, uptime))
 

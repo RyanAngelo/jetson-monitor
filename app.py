@@ -26,17 +26,32 @@ BYTES_PER_MB = 1024 * 1024
 BYTES_PER_KB = 1024
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_MINUTE = 60
+JETSON_MODEL_PATH = '/proc/device-tree/model'
+CPU_THROTTLE_COUNT_PATH = '/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count'
 
 app = Flask(__name__, static_folder='static')
 
 def is_jetson():
     """Check if the system is a Jetson device."""
     try:
-        with open('/proc/device-tree/model', 'r') as f:
+        with open(JETSON_MODEL_PATH, 'r') as f:
             model = f.read().lower()
             return 'jetson' in model
     except (FileNotFoundError, PermissionError, OSError):
         return False
+
+def _run_tegrastats():
+    """Run tegrastats and return the first line of output."""
+    process = subprocess.Popen(
+        ['tegrastats', '--interval', str(TEGRASTATS_INTERVAL)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
+    stats = process.stdout.readline().strip()
+    process.terminate()
+    process.wait(timeout=1)
+    return stats
 
 def parse_tegrastats_value(stats, key, unit=''):
     """Parse a value from tegrastats output."""
@@ -48,24 +63,47 @@ def parse_tegrastats_value(stats, key, unit=''):
         logger.debug(f"Could not parse {key} value from tegrastats output")
     return None
 
+def _parse_ram_from_tegrastats(stats):
+    """Parse RAM usage fields from a tegrastats output line."""
+    if 'RAM' not in stats:
+        return {}
+    try:
+        ram_part = stats.split('RAM')[1].split('MB')[0].strip()
+        used, total = ram_part.split('/')
+        used_f, total_f = float(used), float(total)
+        return {
+            'ram_used': used_f,
+            'ram_total': total_f,
+            'ram_percent': (used_f / total_f) * 100,
+        }
+    except (ValueError, IndexError):
+        logger.debug("Could not parse RAM information from tegrastats")
+        return {}
+
+def _parse_cpu_cores_from_tegrastats(stats):
+    """Parse per-core CPU usage and frequency from a tegrastats output line."""
+    if 'CPU [' not in stats:
+        return {}
+    try:
+        cpu_part = stats.split('CPU [')[1].split(']')[0]
+        cpu_cores = []
+        for core in cpu_part.split(','):
+            try:
+                usage = float(core.split('@')[0].strip('%'))
+                freq = float(core.split('@')[1])
+                cpu_cores.append({'usage': usage, 'frequency': freq})
+            except (ValueError, IndexError):
+                continue
+        return {'cpu_cores': cpu_cores}
+    except (ValueError, IndexError):
+        logger.debug("Could not parse CPU information from tegrastats")
+        return {}
+
 def get_jetson_gpu_metrics():
     """Get GPU metrics using tegrastats for Jetson devices."""
     try:
-        # Use Popen to start tegrastats and pipe its output
-        tegrastats_process = subprocess.Popen(
-            ['tegrastats', '--interval', str(TEGRASTATS_INTERVAL)], 
-            stdout=subprocess.PIPE, 
-            stderr=subprocess.PIPE,
-            text=True
-        )
-        
-        # Read the first line of output
-        stats = tegrastats_process.stdout.readline().strip()
+        stats = _run_tegrastats()
         logger.debug("Processing tegrastats line: %s", stats)
-        
-        # Terminate the process
-        tegrastats_process.terminate()
-        tegrastats_process.wait(timeout=1)
         
         metrics = {}
         
@@ -92,32 +130,9 @@ def get_jetson_gpu_metrics():
         if gpu_power is not None:
             metrics['gpu_power'] = gpu_power
         
-        # Extract RAM information
-        if 'RAM' in stats:
-            try:
-                ram_part = stats.split('RAM')[1].split('MB')[0].strip()
-                used, total = ram_part.split('/')
-                metrics['ram_used'] = float(used)
-                metrics['ram_total'] = float(total)
-                metrics['ram_percent'] = (float(used) / float(total)) * 100
-            except (ValueError, IndexError):
-                logger.debug("Could not parse RAM information from tegrastats")
-        
-        # Extract CPU usage for each core
-        if 'CPU [' in stats:
-            try:
-                cpu_part = stats.split('CPU [')[1].split(']')[0]
-                cpu_cores = []
-                for core in cpu_part.split(','):
-                    try:
-                        usage = float(core.split('@')[0].strip('%'))
-                        freq = float(core.split('@')[1])
-                        cpu_cores.append({'usage': usage, 'frequency': freq})
-                    except (ValueError, IndexError):
-                        continue
-                metrics['cpu_cores'] = cpu_cores
-            except (ValueError, IndexError):
-                logger.debug("Could not parse CPU information from tegrastats")
+        # Extract RAM and CPU core information
+        metrics.update(_parse_ram_from_tegrastats(stats))
+        metrics.update(_parse_cpu_cores_from_tegrastats(stats))
         
         return metrics
             
@@ -218,15 +233,7 @@ def get_thermal_throttling_status():
     try:
         # For Jetson devices, we can get this from tegrastats
         if is_jetson():
-            tegrastats_process = subprocess.Popen(
-                ['tegrastats', '--interval', str(TEGRASTATS_INTERVAL)], 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            stats = tegrastats_process.stdout.readline().strip()
-            tegrastats_process.terminate()
-            tegrastats_process.wait(timeout=1)
+            stats = _run_tegrastats()
             
             # Check for thermal throttling indicators in tegrastats output
             cpu_throttled = 'CPU_THROTTLE' in stats
@@ -240,7 +247,7 @@ def get_thermal_throttling_status():
         else:
             # For non-Jetson systems, we can check CPU thermal throttling
             try:
-                with open('/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count', 'r') as f:
+                with open(CPU_THROTTLE_COUNT_PATH, 'r') as f:
                     throttle_count = int(f.read().strip())
                 return {
                     'cpu_throttled': throttle_count > 0,
