@@ -1,10 +1,12 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import subprocess
 import platform
 import time
 import logging
+import sqlite3
+import os
 
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, request
 import psutil
 import pynvml
 
@@ -28,8 +30,77 @@ SECONDS_PER_HOUR = 3600
 SECONDS_PER_MINUTE = 60
 JETSON_MODEL_PATH = '/proc/device-tree/model'
 CPU_THROTTLE_COUNT_PATH = '/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count'
+DB_PATH = os.path.join(os.path.dirname(__file__), 'metrics.db')
+DB_RETENTION_DAYS = 7
 
 app = Flask(__name__, static_folder='static')
+
+
+def init_db():
+    """Initialize the SQLite database and create the metrics table if needed."""
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                cpu_percent REAL,
+                memory_percent REAL,
+                disk_percent REAL,
+                memory_pressure REAL,
+                swap_percent REAL,
+                gpu_utilization REAL,
+                gpu_temperature REAL,
+                cpu_temperature REAL,
+                total_power REAL,
+                gpu_power REAL,
+                sent_speed REAL,
+                recv_speed REAL
+            )
+        ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_timestamp ON metrics(timestamp)')
+        conn.commit()
+
+
+def save_metrics_to_db(metrics):
+    """Persist a metrics snapshot to the database and purge old records."""
+    gpu = metrics.get('gpu_metrics', {})
+    net = metrics.get('network', {})
+    mem_p = metrics.get('memory_pressure', {})
+    has_gpu = not gpu.get('error')
+
+    row = (
+        metrics['timestamp'],
+        metrics.get('cpu_percent'),
+        metrics.get('memory_percent'),
+        metrics.get('disk_percent'),
+        mem_p.get('memory_pressure'),
+        mem_p.get('swap', {}).get('percent'),
+        gpu.get('gpu_utilization') if has_gpu else None,
+        gpu.get('gpu_temperature') if has_gpu else None,
+        gpu.get('cpu_temperature') if has_gpu else None,
+        gpu.get('total_power') if has_gpu else None,
+        gpu.get('gpu_power') if has_gpu else None,
+        net.get('sent_speed'),
+        net.get('recv_speed'),
+    )
+
+    cutoff = (datetime.now() - timedelta(days=DB_RETENTION_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+
+    try:
+        with sqlite3.connect(DB_PATH, timeout=10) as conn:
+            conn.execute('''
+                INSERT INTO metrics (timestamp, cpu_percent, memory_percent, disk_percent,
+                    memory_pressure, swap_percent, gpu_utilization, gpu_temperature,
+                    cpu_temperature, total_power, gpu_power, sent_speed, recv_speed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', row)
+            conn.execute('DELETE FROM metrics WHERE timestamp < ?', (cutoff,))
+            conn.commit()
+    except sqlite3.Error as e:
+        logger.error("Database error saving metrics: %s", str(e))
+
+
+init_db()
 
 def is_jetson():
     """Check if the system is a Jetson device."""
@@ -373,8 +444,30 @@ def index():
 
 @app.route('/metrics')
 def metrics():
-    """Return system metrics as JSON response."""
-    return jsonify(get_system_metrics())
+    """Return system metrics as JSON response and persist to database."""
+    data = get_system_metrics()
+    save_metrics_to_db(data)
+    return jsonify(data)
+
+
+@app.route('/history')
+def history():
+    """Return historical metrics from the database."""
+    minutes = request.args.get('minutes', 60, type=int)
+    minutes = min(max(minutes, 1), DB_RETENTION_DAYS * 24 * 60)
+    cutoff = (datetime.now() - timedelta(minutes=minutes)).strftime('%Y-%m-%d %H:%M:%S')
+
+    try:
+        with sqlite3.connect(DB_PATH, timeout=10) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                'SELECT * FROM metrics WHERE timestamp >= ? ORDER BY timestamp ASC',
+                (cutoff,)
+            ).fetchall()
+        return jsonify([dict(row) for row in rows])
+    except sqlite3.Error as e:
+        logger.error("Database error fetching history: %s", str(e))
+        return jsonify({'error': 'Failed to fetch history'}), 500
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5005, debug=True) 

@@ -348,9 +348,48 @@ function updateInterval() {
     intervalId = setInterval(updateMetrics, updateIntervalMs);
 }
 
+// Load historical data into charts
+function loadHistory(minutes, btn) {
+    // Update active button state
+    document.querySelectorAll('.history-btn').forEach(b => b.classList.remove('active'));
+    if (btn) btn.classList.add('active');
+
+    fetch(`/history?minutes=${minutes}`)
+        .then(response => response.json())
+        .then(rows => {
+            if (!Array.isArray(rows) || rows.length === 0) return;
+
+            // Clear existing chart data
+            metricsChartData.labels = [];
+            metricsChartData.datasets.forEach(ds => ds.data = []);
+            networkChartData.labels = [];
+            networkChartData.datasets.forEach(ds => ds.data = []);
+
+            rows.forEach(row => {
+                const label = row.timestamp.slice(11, 19); // HH:MM:SS
+                metricsChartData.labels.push(label);
+                metricsChartData.datasets[0].data.push(row.cpu_percent ?? 0);
+                metricsChartData.datasets[1].data.push(row.memory_percent ?? 0);
+                metricsChartData.datasets[2].data.push(row.memory_pressure ?? 0);
+                metricsChartData.datasets[3].data.push(row.swap_percent ?? 0);
+                metricsChartData.datasets[4].data.push(row.disk_percent ?? 0);
+                metricsChartData.datasets[5].data.push(row.gpu_utilization ?? 0);
+
+                networkChartData.labels.push(label);
+                networkChartData.datasets[0].data.push((row.sent_speed ?? 0) / 1024);
+                networkChartData.datasets[1].data.push((row.recv_speed ?? 0) / 1024);
+            });
+
+            metricsChart.update('none');
+            networkChart.update('none');
+        })
+        .catch(error => console.error('Error fetching history:', error));
+}
+
 // Initialize the monitoring
 function init() {
     initCharts();
+    loadHistory(60);
     intervalId = setInterval(updateMetrics, updateIntervalMs);
     updateMetrics(); // Initial update
 }

@@ -70,6 +70,11 @@
             <label for="updateInterval">Update Interval (seconds):</label>
             <input type="number" id="updateInterval" value="5" min="1" max="60">
             <button onclick="updateInterval()">Apply</button>
+            <span class="controls-separator">|</span>
+            <label>History:</label>
+            <button class="history-btn active" onclick="loadHistory(60, this)">1h</button>
+            <button class="history-btn" onclick="loadHistory(360, this)">6h</button>
+            <button class="history-btn" onclick="loadHistory(1440, this)">24h</button>
         </div>
 
         <div class="metrics-grid">

@@ -61,6 +61,16 @@ local_settings.py
 db.sqlite3
 db.sqlite3-journal
 
+# Project-specific
+metrics.db
+metrics.db-journal
+metrics.db-wal
+metrics.db-shm
+
+# macOS
+.DS_Store
+**/.DS_Store
+
 # Flask stuff:
 instance/
 .webassets-cache
