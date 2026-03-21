@@ -37,18 +37,27 @@ DB_RETENTION_DAYS = 7
 METRICS_COLLECTION_INTERVAL_SEC = max(
     1, int(os.environ.get('JETSON_MONITOR_COLLECTION_INTERVAL', '5'))
 )
+# None = non-blocking (since last call); set JETSON_MONITOR_CPU_INTERVAL=1 to restore ~1s blocking sample.
+_raw_cpu_iv = os.environ.get('JETSON_MONITOR_CPU_INTERVAL', '')
+CPU_PERCENT_INTERVAL = None if _raw_cpu_iv == '' else float(_raw_cpu_iv)
 
 app = Flask(__name__, static_folder='static')
 
 _metrics_collector_lock = threading.Lock()
 _metrics_collector_started = False
+_last_metrics_lock = threading.Lock()
+_last_metrics_snapshot = None
 
 
 def _metrics_collection_loop():
+    global _last_metrics_snapshot
     while True:
         try:
             with app.app_context():
-                save_metrics_to_db(get_system_metrics())
+                data = get_system_metrics()
+                with _last_metrics_lock:
+                    _last_metrics_snapshot = data
+                save_metrics_to_db(data)
         except Exception:
             logger.exception('Background metrics collection failed')
         time.sleep(METRICS_COLLECTION_INTERVAL_SEC)
@@ -209,10 +218,13 @@ def _parse_cpu_cores_from_tegrastats(stats):
         logger.debug("Could not parse CPU information from tegrastats")
         return {}
 
-def get_jetson_gpu_metrics():
-    """Get GPU metrics using tegrastats for Jetson devices."""
+def get_jetson_gpu_metrics(tegrastats_line=None):
+    """Get GPU metrics using tegrastats for Jetson devices.
+
+    If tegrastats_line is provided (from a single shared sample), it is parsed instead of spawning tegrastats again.
+    """
     try:
-        stats = _run_tegrastats()
+        stats = tegrastats_line if tegrastats_line is not None else _run_tegrastats()
         logger.debug("Processing tegrastats line: %s", stats)
         
         metrics = {}
@@ -266,10 +278,10 @@ def get_nvidia_gpu_metrics():
         logger.error("Error getting NVIDIA GPU metrics: %s", str(e))
         return {'error': f'Failed to get GPU metrics: {str(e)}'}
 
-def get_gpu_metrics():
+def get_gpu_metrics(jetson_tegrastats_line=None):
     """Get GPU metrics based on the platform."""
     if is_jetson():
-        return get_jetson_gpu_metrics()
+        return get_jetson_gpu_metrics(tegrastats_line=jetson_tegrastats_line)
     else:
         try:
             pynvml.nvmlInit()
@@ -338,12 +350,16 @@ def get_memory_pressure_metrics():
             'memory': {'available': 0, 'total': 0, 'percent': 0}
         }
 
-def get_thermal_throttling_status():
+def get_thermal_throttling_status(jetson_tegrastats_line=None):
     """Get thermal throttling status for CPU and GPU."""
     try:
         # For Jetson devices, we can get this from tegrastats
         if is_jetson():
-            stats = _run_tegrastats()
+            stats = (
+                jetson_tegrastats_line
+                if jetson_tegrastats_line is not None
+                else _run_tegrastats()
+            )
             
             # Check for thermal throttling indicators in tegrastats output
             cpu_throttled = 'CPU_THROTTLE' in stats
@@ -433,33 +449,35 @@ def get_network_metrics():
 def get_system_metrics():
     """Collect and return system metrics including CPU, memory, disk, and GPU usage."""
     # CPU metrics
-    cpu_percent = psutil.cpu_percent(interval=1)
-    
+    cpu_percent = psutil.cpu_percent(interval=CPU_PERCENT_INTERVAL)
+
     # Memory metrics
     memory = psutil.virtual_memory()
     memory_percent = memory.percent
     
     # Get memory pressure metrics
     memory_pressure_metrics = get_memory_pressure_metrics()
-    
-    # Get thermal throttling status
-    thermal_status = get_thermal_throttling_status()
-    
+
+    jetson_line = _run_tegrastats() if is_jetson() else None
+
+    # Get thermal throttling status (reuse one tegrastats line on Jetson)
+    thermal_status = get_thermal_throttling_status(jetson_tegrastats_line=jetson_line)
+
     # Disk metrics
     disk = psutil.disk_usage('/')
     disk_percent = disk.percent
-    
+
     # Network metrics
     network_metrics = get_network_metrics()
-    
+
     # Uptime
     uptime_seconds = int(time.time() - psutil.boot_time())
     uptime_str = format_uptime(uptime_seconds)
-    
-    # GPU metrics
-    gpu_metrics = get_gpu_metrics()
-    
-    return {
+
+    # GPU metrics (reuse same tegrastats line on Jetson)
+    gpu_metrics = get_gpu_metrics(jetson_tegrastats_line=jetson_line)
+
+    result = {
         'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         'cpu_percent': cpu_percent,
         'memory_percent': memory_percent,
@@ -475,6 +493,7 @@ def get_system_metrics():
         'memory_pressure': memory_pressure_metrics,
         'thermal_status': thermal_status
     }
+    return result
 
 @app.route('/')
 def index():
@@ -486,8 +505,11 @@ def index():
 def metrics():
     """Return current system metrics as JSON (historical samples are written by a background task)."""
     _ensure_metrics_collector()
-    data = get_system_metrics()
-    return jsonify(data)
+    with _last_metrics_lock:
+        snap = _last_metrics_snapshot
+    if snap is not None:
+        return jsonify(snap)
+    return jsonify(get_system_metrics())
 
 
 @app.route('/history')
