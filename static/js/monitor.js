@@ -355,15 +355,26 @@ function loadHistory(minutes, btn) {
     if (btn) btn.classList.add('active');
 
     fetch(`/history?minutes=${minutes}`)
-        .then(response => response.json())
-        .then(rows => {
-            if (!Array.isArray(rows) || rows.length === 0) return;
+        .then(response => {
+            if (!response.ok) {
+                throw new Error(`history HTTP ${response.status}`);
+            }
+            return response.json();
+        })
+        .then(payload => {
+            const rows = Array.isArray(payload) ? payload : [];
 
-            // Clear existing chart data
+            // Clear existing chart data (including when history is empty)
             metricsChartData.labels = [];
-            metricsChartData.datasets.forEach(ds => ds.data = []);
+            metricsChartData.datasets.forEach(ds => { ds.data = []; });
             networkChartData.labels = [];
-            networkChartData.datasets.forEach(ds => ds.data = []);
+            networkChartData.datasets.forEach(ds => { ds.data = []; });
+
+            if (rows.length === 0) {
+                metricsChart.update('none');
+                networkChart.update('none');
+                return;
+            }
 
             rows.forEach(row => {
                 const label = row.timestamp.slice(11, 19); // HH:MM:SS

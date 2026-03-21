@@ -5,6 +5,7 @@ import time
 import logging
 import sqlite3
 import os
+import threading
 
 from flask import Flask, render_template, jsonify, request
 import psutil
@@ -32,8 +33,46 @@ JETSON_MODEL_PATH = '/proc/device-tree/model'
 CPU_THROTTLE_COUNT_PATH = '/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count'
 DB_PATH = os.path.join(os.path.dirname(__file__), 'metrics.db')
 DB_RETENTION_DAYS = 7
+# How often the server persists metrics while running (independent of the dashboard).
+METRICS_COLLECTION_INTERVAL_SEC = max(
+    1, int(os.environ.get('JETSON_MONITOR_COLLECTION_INTERVAL', '5'))
+)
 
 app = Flask(__name__, static_folder='static')
+
+_metrics_collector_lock = threading.Lock()
+_metrics_collector_started = False
+
+
+def _metrics_collection_loop():
+    while True:
+        try:
+            with app.app_context():
+                save_metrics_to_db(get_system_metrics())
+        except Exception:
+            logger.exception('Background metrics collection failed')
+        time.sleep(METRICS_COLLECTION_INTERVAL_SEC)
+
+
+def _ensure_metrics_collector():
+    """Start a daemon thread that writes metrics to SQLite while the app process runs."""
+    global _metrics_collector_started
+    if app.config.get('TESTING'):
+        return
+    with _metrics_collector_lock:
+        if _metrics_collector_started:
+            return
+        _metrics_collector_started = True
+        thread = threading.Thread(
+            target=_metrics_collection_loop,
+            name='metrics-collector',
+            daemon=True,
+        )
+        thread.start()
+        logger.info(
+            'Background metrics collection started (every %ss)',
+            METRICS_COLLECTION_INTERVAL_SEC,
+        )
 
 
 def init_db():
@@ -440,19 +479,21 @@ def get_system_metrics():
 @app.route('/')
 def index():
     """Render the main dashboard page."""
+    _ensure_metrics_collector()
     return render_template('index.html')
 
 @app.route('/metrics')
 def metrics():
-    """Return system metrics as JSON response and persist to database."""
+    """Return current system metrics as JSON (historical samples are written by a background task)."""
+    _ensure_metrics_collector()
     data = get_system_metrics()
-    save_metrics_to_db(data)
     return jsonify(data)
 
 
 @app.route('/history')
 def history():
     """Return historical metrics from the database."""
+    _ensure_metrics_collector()
     minutes = request.args.get('minutes', 60, type=int)
     minutes = min(max(minutes, 1), DB_RETENTION_DAYS * 24 * 60)
     cutoff = (datetime.now() - timedelta(minutes=minutes)).strftime('%Y-%m-%d %H:%M:%S')

@@ -20,6 +20,7 @@ class TestApp(unittest.TestCase):
 
     def setUp(self):
         """Set up test fixtures."""
+        app.app.config['TESTING'] = True
         # Reset any function attributes that might persist between tests
         if hasattr(app.get_network_metrics, 'prev_net_io'):
             delattr(app.get_network_metrics, 'prev_net_io')
@@ -469,9 +470,10 @@ class TestApp(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         mock_render.assert_called_once_with('index.html')
 
+    @patch('app.save_metrics_to_db')
     @patch('app.get_system_metrics')
-    def test_metrics_route(self, mock_metrics):
-        """Test the metrics route."""
+    def test_metrics_route(self, mock_metrics, mock_save):
+        """Test the metrics route returns live data without writing the DB (collector handles persistence)."""
         mock_metrics.return_value = {'cpu_percent': 25.0}
         
         with app.app.test_client() as client:
@@ -480,6 +482,15 @@ class TestApp(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, {'cpu_percent': 25.0})
         mock_metrics.assert_called_once()
+        mock_save.assert_not_called()
+
+    @patch('threading.Thread')
+    def test_background_collector_not_started_when_testing(self, mock_thread):
+        """Background collector must not start while Flask TESTING is enabled."""
+        app.app.config['TESTING'] = True
+        with app.app.test_client() as client:
+            client.get('/metrics')
+        mock_thread.assert_not_called()
 
 
 if __name__ == '__main__':
