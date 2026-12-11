@@ -4,158 +4,177 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Jetson Monitor</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-    <script src="{{ url_for('static', filename='js/monitor.js') }}"></script>
-    <style>
-        .container {
-            max-width: 100%;
-            padding: 20px;
-            box-sizing: border-box;
-        }
-
-        .chart-container {
-            position: relative;
-            margin: 20px 0;
-            width: 100%;
-            height: 200px;
-            background: #1a1a1a;
-            border-radius: 8px;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.2);
-            padding: 10px;
-            box-sizing: border-box;
-            overflow: hidden;
-        }
-
-        .metrics-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 20px;
-            margin-bottom: 20px;
-        }
-        
-        .card {
-            width: 100%;
-            box-sizing: border-box;
-            padding: 20px;
-        }
-        
-        @media (max-width: 768px) {
-            .container {
-                padding: 10px;
-            }
-            
-            .chart-container {
-                height: 300px;
-                margin: 15px 0;
-            }
-            
-            .metric-card {
-                margin-bottom: 15px;
-            }
-            
-            .card {
-                padding: 15px;
-            }
-        }
-    </style>
+    <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/monitor.js') }}" defer></script>
 </head>
 <body>
     <div class="container">
-        <div class="header">
-            <h1>Jetson Monitor</h1>
-        </div>
-        
+        <header class="header">
+            <div>
+                <h1>Jetson Monitor</h1>
+                <div class="device-info" id="deviceInfo">Loading device info…</div>
+            </div>
+            <div class="conn-status conn-connecting" id="connStatus" role="status" aria-live="polite">
+                <span class="conn-dot" aria-hidden="true"></span>
+                <span id="connText">Connecting…</span>
+            </div>
+        </header>
+
+        <div class="alert-banner" id="alertBanner" role="alert" hidden></div>
+
         <div class="controls">
-            <label for="updateInterval">Update Interval (seconds):</label>
-            <input type="number" id="updateInterval" value="5" min="1" max="60">
-            <button onclick="updateInterval()">Apply</button>
-            <span class="controls-separator">|</span>
-            <label>History:</label>
-            <button class="history-btn active" onclick="loadHistory(60, this)">1h</button>
-            <button class="history-btn" onclick="loadHistory(360, this)">6h</button>
-            <button class="history-btn" onclick="loadHistory(1440, this)">24h</button>
+            <span class="controls-label" id="rangeLabel">History</span>
+            <div class="range-group" role="group" aria-labelledby="rangeLabel">
+                <button type="button" class="range-btn" data-minutes="60">1h</button>
+                <button type="button" class="range-btn" data-minutes="360">6h</button>
+                <button type="button" class="range-btn" data-minutes="1440">24h</button>
+                <button type="button" class="range-btn" data-minutes="10080">7d</button>
+            </div>
+            <span class="controls-note" id="samplingNote"></span>
         </div>
 
-        <div class="metrics-grid">
-            <div class="metric-card">
-                <div class="metric-title">CPU Usage</div>
-                <div class="metric-value" id="cpuValue">0%</div>
+        <section class="section" aria-labelledby="computeHeading">
+            <h2 id="computeHeading">Compute</h2>
+            <div class="metrics-grid">
+                <div class="metric-card" data-metric="cpu">
+                    <div class="metric-title">CPU Usage</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="gpu">
+                    <div class="metric-title">GPU Usage</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <div class="metric-subtitle"></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="cpuTemp" data-jetson-only>
+                    <div class="metric-title">CPU Temperature</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="gpuTemp" data-jetson-only>
+                    <div class="metric-title">GPU Temperature</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="thermal">
+                    <div class="metric-title">Thermal Status</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <div class="metric-subtitle"></div>
+                </div>
             </div>
-            <div class="metric-card">
-                <div class="metric-title">Memory Usage</div>
-                <div class="metric-value" id="memoryValue">0%</div>
+            <div class="cores-card" id="coresCard" hidden>
+                <div class="metric-title">Per-core CPU</div>
+                <div class="cores" id="cores"></div>
             </div>
-            <div class="metric-card">
-                <div class="metric-title">Memory Pressure</div>
-                <div class="metric-value" id="memoryPressureValue">0</div>
-                <div class="metric-subtitle">Pressure Score</div>
+            <div class="charts-grid">
+                <div class="chart-container">
+                    <h3 class="chart-title">CPU &amp; GPU utilization (%)</h3>
+                    <div class="chart-body"><canvas id="utilChart"></canvas></div>
+                </div>
+                <div class="chart-container" data-jetson-only>
+                    <h3 class="chart-title">Temperature (°C)</h3>
+                    <div class="chart-body"><canvas id="tempChart"></canvas></div>
+                </div>
             </div>
-            <div class="metric-card">
-                <div class="metric-title">Swap Usage</div>
-                <div class="metric-value" id="swapValue">0%</div>
-                <div class="metric-subtitle" id="swapDetails">0 MB / 0 MB</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Disk Usage</div>
-                <div class="metric-value" id="diskValue">0%</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">GPU Usage</div>
-                <div class="metric-value" id="gpuValue">0%</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">GPU Temperature</div>
-                <div class="metric-value" id="gpuTempValue">0°C</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">CPU Temperature</div>
-                <div class="metric-value" id="cpuTempValue">0°C</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Total Power</div>
-                <div class="metric-value" id="powerValue">0mW</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">GPU Power</div>
-                <div class="metric-value" id="gpuPowerValue">0mW</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Thermal Status</div>
-                <div class="metric-value" id="thermalStatusValue">-</div>
-                <div class="metric-subtitle" id="thermalDetails">-</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">System Uptime</div>
-                <div class="metric-value" id="uptimeValue">-</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Network Sent</div>
-                <div class="metric-value" id="networkSentValue">-</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Network Received</div>
-                <div class="metric-value" id="networkRecvValue">-</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Total Network Sent</div>
-                <div class="metric-value" id="totalNetworkSentValue">-</div>
-            </div>
-            <div class="metric-card">
-                <div class="metric-title">Total Network Received</div>
-                <div class="metric-value" id="totalNetworkRecvValue">-</div>
-            </div>
-        </div>
+        </section>
 
-        <div class="chart-container">
-            <canvas id="metricsChart"></canvas>
-        </div>
+        <section class="section" aria-labelledby="memoryHeading">
+            <h2 id="memoryHeading">Memory</h2>
+            <div class="metrics-grid">
+                <div class="metric-card" data-metric="mem">
+                    <div class="metric-title">Memory Usage</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <div class="metric-subtitle"></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="swap">
+                    <div class="metric-title">Swap Usage</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <div class="metric-subtitle"></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="pressure">
+                    <div class="metric-title">Memory Pressure</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                    <div class="metric-subtitle">Score, 0–100</div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+            </div>
+            <div class="charts-grid">
+                <div class="chart-container">
+                    <h3 class="chart-title">Memory, swap &amp; pressure (%, score)</h3>
+                    <div class="chart-body"><canvas id="memChart"></canvas></div>
+                </div>
+            </div>
+        </section>
 
-        <div class="chart-container">
-            <canvas id="networkChart"></canvas>
-        </div>
+        <section class="section" aria-labelledby="powerHeading" data-jetson-only>
+            <h2 id="powerHeading">Power</h2>
+            <div class="metrics-grid">
+                <div class="metric-card" data-metric="power">
+                    <div class="metric-title">Total Power</div>
+                    <div class="metric-row"><span class="metric-value">—</span></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="gpuPower">
+                    <div class="metric-title">GPU Power</div>
+                    <div class="metric-row"><span class="metric-value">—</span></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" id="railsCard" hidden>
+                    <div class="metric-title">Power Rails</div>
+                    <dl class="rails" id="rails"></dl>
+                </div>
+            </div>
+            <div class="charts-grid">
+                <div class="chart-container">
+                    <h3 class="chart-title">Power draw (W)</h3>
+                    <div class="chart-body"><canvas id="powerChart"></canvas></div>
+                </div>
+            </div>
+        </section>
 
-        <div class="timestamp" id="timestamp"></div>
+        <section class="section" aria-labelledby="networkHeading">
+            <h2 id="networkHeading">Network</h2>
+            <div class="metrics-grid">
+                <div class="metric-card" data-metric="netSent">
+                    <div class="metric-title">Upload</div>
+                    <div class="metric-row"><span class="metric-value">—</span></div>
+                    <div class="metric-subtitle"></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+                <div class="metric-card" data-metric="netRecv">
+                    <div class="metric-title">Download</div>
+                    <div class="metric-row"><span class="metric-value">—</span></div>
+                    <div class="metric-subtitle"></div>
+                    <svg class="sparkline" aria-hidden="true"></svg>
+                </div>
+            </div>
+            <div class="charts-grid">
+                <div class="chart-container">
+                    <h3 class="chart-title">Network throughput</h3>
+                    <div class="chart-body"><canvas id="netChart"></canvas></div>
+                </div>
+            </div>
+        </section>
+
+        <section class="section" aria-labelledby="systemHeading">
+            <h2 id="systemHeading">System</h2>
+            <div class="metrics-grid">
+                <div class="metric-card" data-metric="disk">
+                    <div class="metric-title">Disk Usage (/)</div>
+                    <div class="metric-row"><span class="metric-value">—</span><span class="metric-status"></span></div>
+                </div>
+                <div class="metric-card" data-metric="uptime">
+                    <div class="metric-title">Uptime</div>
+                    <div class="metric-row"><span class="metric-value">—</span></div>
+                </div>
+            </div>
+        </section>
+
+        <footer class="timestamp" id="timestamp"></footer>
     </div>
 </body>
-</html> 
+</html>

@@ -1,4 +1,8 @@
 from datetime import datetime, timedelta
+import functools
+import math
+import re
+import socket
 import subprocess
 import platform
 import time
@@ -33,6 +37,13 @@ JETSON_MODEL_PATH = '/proc/device-tree/model'
 CPU_THROTTLE_COUNT_PATH = '/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count'
 DB_PATH = os.path.join(os.path.dirname(__file__), 'metrics.db')
 DB_RETENTION_DAYS = 7
+# /history downsamples so a response never carries more than roughly this many points.
+HISTORY_MAX_POINTS = 720
+TOTAL_POWER_RAILS = ('VDD_IN', 'POM_5V_IN')
+GPU_POWER_RAILS = ('VDD_CPU_GPU_CV', 'VDD_GPU_SOC', 'VDD_GPU', 'POM_5V_GPU')
+NV_TEGRA_RELEASE_PATH = '/etc/nv_tegra_release'
+# Matches tegrastats power rails, e.g. "VDD_IN 5000mW/5000mW" (Orin) or "POM_5V_IN 3000/3000" (Nano).
+POWER_RAIL_RE = re.compile(r'\b((?:VDD|VIN|POM)_[A-Z0-9_]+)\s+(\d+)(?:mW)?(?:/\d+(?:mW)?)?')
 # How often the server persists metrics while running (independent of the dashboard).
 METRICS_COLLECTION_INTERVAL_SEC = max(
     1, int(os.environ.get('JETSON_MONITOR_COLLECTION_INTERVAL', '5'))
@@ -47,16 +58,27 @@ _metrics_collector_lock = threading.Lock()
 _metrics_collector_started = False
 _last_metrics_lock = threading.Lock()
 _last_metrics_snapshot = None
+# Set once the collector has stored its first snapshot.
+_first_snapshot_ready = threading.Event()
+FIRST_SNAPSHOT_WAIT_SEC = 3
+CPU_PRIME_SEC = 0.5
 
 
 def _metrics_collection_loop():
     global _last_metrics_snapshot
+    # psutil keeps the non-blocking cpu_percent() baseline per thread, and the first call
+    # in a thread always returns 0.0. Prime it here so the first real sample is meaningful.
+    if CPU_PERCENT_INTERVAL is None:
+        psutil.cpu_percent(interval=None)
+        psutil.cpu_percent(interval=None, percpu=True)
+        time.sleep(CPU_PRIME_SEC)
     while True:
         try:
             with app.app_context():
                 data = get_system_metrics()
                 with _last_metrics_lock:
                     _last_metrics_snapshot = data
+                _first_snapshot_ready.set()
                 save_metrics_to_db(data)
         except Exception:
             logger.exception('Background metrics collection failed')
@@ -207,16 +229,25 @@ def _parse_cpu_cores_from_tegrastats(stats):
         cpu_part = stats.split('CPU [')[1].split(']')[0]
         cpu_cores = []
         for core in cpu_part.split(','):
+            core = core.strip()
+            if core == 'off':
+                cpu_cores.append({'usage': None, 'frequency': None, 'online': False})
+                continue
             try:
                 usage = float(core.split('@')[0].strip('%'))
                 freq = float(core.split('@')[1])
-                cpu_cores.append({'usage': usage, 'frequency': freq})
+                cpu_cores.append({'usage': usage, 'frequency': freq, 'online': True})
             except (ValueError, IndexError):
                 continue
         return {'cpu_cores': cpu_cores}
     except (ValueError, IndexError):
         logger.debug("Could not parse CPU information from tegrastats")
         return {}
+
+def _parse_power_rails_from_tegrastats(stats):
+    """Parse every power rail (current reading, mW) from a tegrastats output line."""
+    rails = {name: float(current) for name, current in POWER_RAIL_RE.findall(stats)}
+    return {'power_rails': rails} if rails else {}
 
 def get_jetson_gpu_metrics(tegrastats_line=None):
     """Get GPU metrics using tegrastats for Jetson devices.
@@ -255,6 +286,17 @@ def get_jetson_gpu_metrics(tegrastats_line=None):
         # Extract RAM and CPU core information
         metrics.update(_parse_ram_from_tegrastats(stats))
         metrics.update(_parse_cpu_cores_from_tegrastats(stats))
+        metrics.update(_parse_power_rails_from_tegrastats(stats))
+        # Older boards (e.g. Nano) name their rails differently; fill the headline fields from them.
+        rails = metrics.get('power_rails', {})
+        if 'total_power' not in metrics:
+            total = next((rails[r] for r in TOTAL_POWER_RAILS if r in rails), None)
+            if total is not None:
+                metrics['total_power'] = total
+        if 'gpu_power' not in metrics:
+            gpu = next((rails[r] for r in GPU_POWER_RAILS if r in rails), None)
+            if gpu is not None:
+                metrics['gpu_power'] = gpu
         
         return metrics
             
@@ -446,6 +488,33 @@ def get_network_metrics():
         'recv_speed_human': f"{recv_speed / BYTES_PER_KB:.1f} KB/s"
     }
 
+def get_cpu_cores(gpu_metrics):
+    """Per-core CPU usage/frequency: from tegrastats on Jetson, otherwise from psutil."""
+    cores = gpu_metrics.get('cpu_cores') if isinstance(gpu_metrics, dict) else None
+    if cores:
+        return cores
+    try:
+        usages = psutil.cpu_percent(interval=None, percpu=True)
+        try:
+            freqs = psutil.cpu_freq(percpu=True) or []
+        except (AttributeError, NotImplementedError, OSError):
+            freqs = []
+        if not isinstance(usages, (list, tuple)):
+            return []
+        # Only trust per-core frequencies when psutil returns one per core (some OSes return one total).
+        per_core_freqs = len(freqs) == len(usages)
+        return [
+            {
+                'usage': usage,
+                'frequency': freqs[i].current if per_core_freqs else None,
+                'online': True,
+            }
+            for i, usage in enumerate(usages)
+        ]
+    except Exception as e:  # psutil can raise platform-specific errors here
+        logger.debug("Could not read per-core CPU usage: %s", e)
+        return []
+
 def get_system_metrics():
     """Collect and return system metrics including CPU, memory, disk, and GPU usage."""
     # CPU metrics
@@ -491,7 +560,8 @@ def get_system_metrics():
             'is_jetson': is_jetson()
         },
         'memory_pressure': memory_pressure_metrics,
-        'thermal_status': thermal_status
+        'thermal_status': thermal_status,
+        'cpu_cores': get_cpu_cores(gpu_metrics),
     }
     return result
 
@@ -505,6 +575,10 @@ def index():
 def metrics():
     """Return current system metrics as JSON (historical samples are written by a background task)."""
     _ensure_metrics_collector()
+    # Sampling here at the same moment as the collector would make the second
+    # non-blocking cpu_percent() call return ~0%, so wait briefly for its first snapshot.
+    if _metrics_collector_started:
+        _first_snapshot_ready.wait(timeout=FIRST_SNAPSHOT_WAIT_SEC)
     with _last_metrics_lock:
         snap = _last_metrics_snapshot
     if snap is not None:
@@ -512,25 +586,119 @@ def metrics():
     return jsonify(get_system_metrics())
 
 
+HISTORY_COLUMNS = (
+    'cpu_percent', 'memory_percent', 'disk_percent', 'memory_pressure', 'swap_percent',
+    'gpu_utilization', 'gpu_temperature', 'cpu_temperature', 'total_power', 'gpu_power',
+    'sent_speed', 'recv_speed',
+)
+
+
+def history_bucket_seconds(minutes):
+    """Bucket width that keeps a history window at or under HISTORY_MAX_POINTS points."""
+    return max(
+        METRICS_COLLECTION_INTERVAL_SEC,
+        math.ceil(minutes * SECONDS_PER_MINUTE / HISTORY_MAX_POINTS),
+    )
+
+
+def fetch_history(minutes):
+    """Return (bucket_seconds, rows) for the last `minutes`, averaged into buckets when needed."""
+    bucket = history_bucket_seconds(minutes)
+    cutoff = (datetime.now() - timedelta(minutes=minutes)).strftime('%Y-%m-%d %H:%M:%S')
+    cols = ', '.join(HISTORY_COLUMNS)
+    if bucket <= METRICS_COLLECTION_INTERVAL_SEC:
+        query = f'SELECT timestamp, {cols} FROM metrics WHERE timestamp >= ? ORDER BY timestamp ASC'
+        params = (cutoff,)
+    else:
+        averages = ', '.join(f'ROUND(AVG({c}), 2) AS {c}' for c in HISTORY_COLUMNS)
+        query = (
+            f'SELECT MIN(timestamp) AS timestamp, {averages} FROM metrics '
+            "WHERE timestamp >= ? GROUP BY CAST(strftime('%s', timestamp) AS INTEGER) / ? "
+            'ORDER BY timestamp ASC'
+        )
+        params = (cutoff, bucket)
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(query, params).fetchall()
+    return bucket, [dict(row) for row in rows]
+
+
 @app.route('/history')
 def history():
-    """Return historical metrics from the database."""
+    """Return historical metrics from the database, downsampled for long windows."""
     _ensure_metrics_collector()
     minutes = request.args.get('minutes', 60, type=int)
     minutes = min(max(minutes, 1), DB_RETENTION_DAYS * 24 * 60)
-    cutoff = (datetime.now() - timedelta(minutes=minutes)).strftime('%Y-%m-%d %H:%M:%S')
-
     try:
-        with sqlite3.connect(DB_PATH, timeout=10) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                'SELECT * FROM metrics WHERE timestamp >= ? ORDER BY timestamp ASC',
-                (cutoff,)
-            ).fetchall()
-        return jsonify([dict(row) for row in rows])
+        bucket, rows = fetch_history(minutes)
+        return jsonify({'minutes': minutes, 'bucket_seconds': bucket, 'points': rows})
     except sqlite3.Error as e:
         logger.error("Database error fetching history: %s", str(e))
         return jsonify({'error': 'Failed to fetch history'}), 500
+
+
+def _run_quiet(cmd, timeout=2):
+    """Run a command and return stripped stdout, or None if it is missing or fails."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _read_text(path):
+    try:
+        with open(path, 'r') as f:
+            return f.read().replace('\x00', '').strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def get_static_device_info():
+    """Device facts that do not change while the process runs (cached)."""
+    model = _read_text(JETSON_MODEL_PATH)
+    l4t = None
+    release = _read_text(NV_TEGRA_RELEASE_PATH)
+    if release:
+        match = re.search(r'R(\d+)\s*\(release\),\s*REVISION:\s*([\d.]+)', release)
+        if match:
+            l4t = f'R{match.group(1)}.{match.group(2)}'
+    jetpack = None
+    if is_jetson():
+        jetpack = _run_quiet(['dpkg-query', '-W', '-f=${Version}', 'nvidia-jetpack'])
+        if jetpack:
+            jetpack = jetpack.split('-')[0].split('+')[0]
+    return {
+        'model': model or f'{platform.system()} {platform.machine()}',
+        'l4t': l4t,
+        'jetpack': jetpack,
+    }
+
+
+def get_power_mode():
+    """Current nvpmodel power mode name (e.g. '15W'), or None if unavailable."""
+    if not is_jetson():
+        return None
+    output = _run_quiet(['nvpmodel', '-q'])
+    if not output:
+        return None
+    match = re.search(r'NV Power Mode:\s*(.+)', output)
+    return match.group(1).strip() if match else None
+
+
+@app.route('/info')
+def info():
+    """Device and server configuration shown in the dashboard header."""
+    _ensure_metrics_collector()
+    return jsonify({
+        **get_static_device_info(),
+        'hostname': socket.gethostname(),
+        'power_mode': get_power_mode(),
+        'is_jetson': is_jetson(),
+        'collection_interval_sec': METRICS_COLLECTION_INTERVAL_SEC,
+        'retention_days': DB_RETENTION_DAYS,
+    })
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5005, debug=True) 

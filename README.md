@@ -31,16 +31,26 @@ A real-time web-based monitoring dashboard for Jetson devices. This application 
 - Visual pressure indicators
 
 ### Visualization
-- Real-time interactive charts
-- Historical data tracking
-- Configurable update intervals (1-60 seconds)
-- Color-coded status indicators
+- Metrics grouped into Compute, Memory, Power, Network and System sections
+- Sparkline trend in each metric card
+- Separate charts for utilization, temperature, memory, power and network
+- Per-core CPU usage (and frequency on hover)
+- Per-rail power readings from tegrastats
+- History ranges of 1h, 6h, 24h and 7d, averaged on the server for long ranges
+- Outages show as gaps in the charts instead of connecting lines
+
+### Status and Alerts
+- Live / Stale / Offline connection badge
+- Alert banner and page-title warning when a metric is high or the board is throttling
+- Status shown as icon + word (✓ Normal, ▲ Elevated, ⚠ High), not color alone
+- Missing data shows as "—" instead of 0; Jetson-only cards are hidden on other machines
 
 ### User Interface
-- Modern, responsive dark theme
-- Mobile-friendly design
-- Real-time metric updates
-- Intuitive layout
+- Responsive dark theme
+- Device header: model, hostname, JetPack/L4T version and nvpmodel power mode
+- Polling pauses while the tab is hidden
+- Selected history range and hidden chart series are remembered in the browser
+- Chart.js is bundled locally (`static/vendor/`), so the dashboard works offline
 
 ## Requirements
 
@@ -84,7 +94,15 @@ python app.py
 http://localhost:5005
 ```
 
-3. The dashboard will automatically start displaying system metrics. You can adjust the update interval using the control panel at the top of the page.
+3. The dashboard will automatically start displaying system metrics. It polls at the server's collection interval (5 seconds by default; set `JETSON_MONITOR_COLLECTION_INTERVAL` to change it).
+
+### HTTP endpoints
+
+| Endpoint | Returns |
+|---|---|
+| `/metrics` | Latest metrics snapshot |
+| `/history?minutes=N` | `{minutes, bucket_seconds, points}`: stored samples for the last N minutes, averaged into `bucket_seconds` buckets so a response has at most ~720 points |
+| `/info` | Device model, hostname, JetPack/L4T version, power mode, collection interval |
 
 ## Features in Detail
 
@@ -93,19 +111,15 @@ http://localhost:5005
   - Memory usage (60% weight)
   - Swap usage (30% weight)
   - Available memory (10% weight)
-- Color-coded indicators:
-  - Green: Low pressure (≤ 30)
-  - Yellow: Moderate pressure (31-70)
-  - Red: High pressure (> 70)
+- Status indicators:
+  - ✓ Normal (< 30)
+  - ▲ Elevated (30-70)
+  - ⚠ High (≥ 70)
 
 ### Thermal Monitoring
 - Real-time thermal status tracking
 - CPU and GPU throttling detection
-- Status indicators:
-  - Normal: Green
-  - Throttled: Red
-  - Unknown: Yellow
-  - Error: Grey
+- Status indicators: ✓ Normal, ⚠ Throttled, ? Unknown
 
 ### Network Monitoring
 - Real-time throughput tracking
@@ -126,23 +140,24 @@ jetson-monitor/
 ├── static/
 │   ├── css/
 │   │   └── style.css     # Stylesheet
-│   └── js/
-│       ├── charts.js     # Chart functionality
-│       └── monitor.js    # Frontend logic
+│   ├── js/
+│   │   └── monitor.js    # Frontend logic
+│   └── vendor/
+│       └── chart.umd.min.js  # Chart.js 4.6.3 (bundled for offline use)
 ├── templates/
 │   └── index.html        # Main dashboard template
 └── tests/
     ├── __init__.py       # Tests package
     ├── test_app.py       # Unit tests
     ├── test_integration.py # Integration tests
+    ├── test_history_info.py # /history, /info and tegrastats parsing tests
     └── README.md         # Test documentation
 ```
 
 ## Notes
 
 - The application requires NVIDIA Management Library (NVML) for GPU monitoring
-- Default update interval is 1 second, adjustable between 1 and 60 seconds
-- Charts display the last 60 data points by default
+- Metrics are collected every 5 seconds by a background thread and kept for 7 days
 - Memory pressure scoring is weighted to prioritize memory usage and swap utilization
 - Thermal monitoring is optimized for Jetson devices but works on other systems
 
